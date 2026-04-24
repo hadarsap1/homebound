@@ -79,9 +79,7 @@ export default function SignupPage() {
     setLoading(true);
 
     const { data: family, error: familyError } = await supabase
-      .from("families")
-      .select()
-      .eq("invite_code", inviteCode.toUpperCase().trim())
+      .rpc("find_family_by_invite", { code: inviteCode })
       .single();
 
     if (familyError || !family) {

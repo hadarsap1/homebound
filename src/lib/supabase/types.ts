@@ -372,6 +372,15 @@ export interface Database {
         Args: Record<string, never>;
         Returns: string;
       };
+      find_family_by_invite: {
+        Args: { code: string };
+        Returns: {
+          id: string;
+          name: string;
+          invite_code: string;
+          created_at: string;
+        }[];
+      };
     };
   };
 }
