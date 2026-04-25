@@ -12,12 +12,48 @@ import {
   extractBoolean,
   extractPhones,
 } from "@/lib/url-parser";
+import { createClient } from "@/lib/supabase/server";
+import { validateExternalUrl } from "@/lib/ssrf-guard";
+
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX = 20;
+
+const rateLimitHits = new Map<string, { count: number; resetAt: number }>();
+function rateLimit(key: string): boolean {
+  const now = Date.now();
+  const entry = rateLimitHits.get(key);
+  if (!entry || entry.resetAt <= now) {
+    rateLimitHits.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return false;
+  }
+  entry.count++;
+  return entry.count > RATE_LIMIT_MAX;
+}
 
 export async function POST(request: NextRequest) {
   try {
+    // 1. Auth — only signed-in users may invoke the URL fetcher.
+    const supabase = await createClient();
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    // 2. Per-user rate limit (in-memory, per-process; resets on cold start).
+    if (rateLimit(user.id)) {
+      return NextResponse.json({ error: "Too many requests" }, { status: 429 });
+    }
+
     const { url } = await request.json();
     if (!url) {
       return NextResponse.json({ error: "URL required" }, { status: 400 });
+    }
+
+    // 3. SSRF guard — protocol, allowlist, DNS public-IP check.
+    const guard = await validateExternalUrl(url);
+    if (!guard.ok) {
+      return NextResponse.json({ error: guard.reason }, { status: 400 });
     }
 
     const empty = {
@@ -35,15 +71,14 @@ export async function POST(request: NextRequest) {
       raw_description: "",
     };
 
-    // Determine site type
-    const isFacebook = /facebook\.com|fb\.com|fbcdn/i.test(url);
-    const isYad2 = /yad2\.co\.il/i.test(url);
-    const isMadlan = /madlan\.co\.il/i.test(url);
+    const isFacebook = /facebook\.com|fb\.com|fbcdn/i.test(guard.url.hostname);
+    const isYad2 = /yad2\.co\.il/i.test(guard.url.hostname);
+    const isMadlan = /madlan\.co\.il/i.test(guard.url.hostname);
 
     // Fetch with appropriate headers
     let html = "";
     try {
-      html = await fetchPage(url, isFacebook);
+      html = await fetchPage(guard.url.toString(), isFacebook);
     } catch {
       return NextResponse.json({ ...empty, error: "Could not fetch page" });
     }
@@ -155,28 +190,57 @@ export async function POST(request: NextRequest) {
 
 // --- Fetch helper (not extracted since it uses server-side fetch) ---
 
-async function fetchPage(url: string, isFacebook: boolean): Promise<string> {
+async function fetchPage(url: string, _isFacebook: boolean): Promise<string> {
   const headers: Record<string, string> = {
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+    "User-Agent":
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   };
 
-  if (isFacebook) {
-    headers["User-Agent"] =
-      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
-  } else {
-    headers["User-Agent"] =
-      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+  // `redirect: "follow"` is unsafe — a 302 to a private IP would bypass the
+  // pre-fetch DNS check. Re-validate every hop explicitly via "manual".
+  let current = url;
+  for (let hop = 0; hop < 5; hop++) {
+    const res = await fetch(current, {
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(15000),
+    });
+
+    // 3xx — verify the next hop is in the allowlist and not a private IP.
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) throw new Error(`HTTP ${res.status} without Location`);
+      const next = new URL(loc, current);
+      const guard = await validateExternalUrl(next.toString());
+      if (!guard.ok) throw new Error(`Redirect blocked: ${guard.reason}`);
+      current = guard.url.toString();
+      continue;
+    }
+
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    // Read up to MAX_RESPONSE_BYTES; abort if a peer returns an unbounded stream.
+    const reader = res.body?.getReader();
+    if (!reader) return "";
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new Error("Response too large");
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
   }
 
-  const res = await fetch(url, {
-    headers,
-    redirect: "follow",
-    signal: AbortSignal.timeout(15000),
-  });
-
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return await res.text();
+  // Hit redirect cap without resolving — refuse rather than recurse forever.
+  throw new Error("Too many redirects");
 }
 
 // --- JSON-LD (kept here since it's only used by the route) ---
